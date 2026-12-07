@@ -7,13 +7,19 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
+
+concurrency:
+  group: aga-source-review
+  cancel-in-progress: false
 
 jobs:
   check:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -34,16 +40,46 @@ jobs:
           if [ -z "$meaningful" ]; then
             git restore --source=HEAD -- data/aga-source-status.json
           fi
-      - name: Abrir revisão quando houver mudança
-        uses: peter-evans/create-pull-request@v7
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          commit-message: "Atualiza verificação de fontes oficiais da AGA"
-          title: "Revisão clínica: fontes oficiais da AGA"
-          body: |
-            A verificação semanal encontrou mudança em uma fonte oficial do Ministério da Saúde ou registrou indisponibilidade.
+      - name: Preparar relatório no branch de revisão
+        shell: bash
+        run: |
+          set -euo pipefail
+          report=data/aga-source-status.json
+          review=refs/heads/codex/aga-source-review
+          if git diff --quiet -- "$report"; then
+            echo 'Sem mudança que exija revisão.'
+            exit 0
+          fi
 
-            Hashes são evidência de mudança no conteúdo e não alteram automaticamente cortes, critérios ou recomendações. Faça revisão clínica humana do arquivo `data/aga-source-status.json` e das fontes vinculadas antes de qualquer alteração no motor.
-          branch: codex/aga-source-review
-          delete-branch: true
-          add-paths: data/aga-source-status.json
+          base=$(git rev-parse HEAD)
+          bot_email='41898282+github-actions[bot]@users.noreply.github.com'
+          old=$(git ls-remote --heads origin "$review" | cut -f1)
+          parents=(-p "$base")
+          if [ -n "$old" ]; then
+            git fetch --no-tags origin "$review"
+            previous=$(git rev-parse FETCH_HEAD)
+            if [ "$previous" != "$old" ]; then
+              echo 'O branch de revisão mudou durante esta execução.' >&2
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "$old" "$base"; then
+              if [ "$(git diff --name-only "$base...$old")" != "$report" ] ||
+                 [ "$(git log --format=%ce "$base..$old" | sort -u)" != "$bot_email" ]; then
+                echo 'O branch de revisão contém alterações fora do escopo da automação.' >&2
+                exit 1
+              fi
+              parents+=(-p "$old")
+            fi
+          fi
+
+          git add -- "$report"
+          test "$(git diff --cached --name-only)" = "$report"
+          tree=$(git write-tree)
+          if [ -n "$old" ] && [ "$(git rev-parse "$old^{tree}")" = "$tree" ]; then
+            echo 'A mesma revisão já foi preparada.'
+            exit 0
+          fi
+          commit=$(git -c user.name='github-actions[bot]' -c user.email="$bot_email" \
+            commit-tree "$tree" "${parents[@]}" -m 'Atualiza verificação de fontes oficiais da AGA')
+          git push origin "$commit:$review"
+          echo "Relatório preparado para revisão: $commit"
