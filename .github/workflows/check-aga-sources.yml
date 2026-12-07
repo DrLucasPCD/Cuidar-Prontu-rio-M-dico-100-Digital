@@ -6,7 +6,8 @@ on:
     - cron: "23 8 * * 1"
 
 permissions:
-  contents: write
+  contents: read
+  issues: write
 
 concurrency:
   group: aga-source-review
@@ -18,8 +19,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -31,55 +30,48 @@ jobs:
           name: aga-source-status-${{ github.run_id }}
           path: data/aga-source-status.json
           retention-days: 90
-      - name: Não criar PR apenas por atualizar o relógio da consulta
-        run: |
-          if git diff --quiet -- data/aga-source-status.json; then
-            exit 0
-          fi
-          meaningful="$(git diff --unified=0 -- data/aga-source-status.json | grep -E '^[+-].*\"(status|changeDetected|clinicalReviewPending|contentHash|error|httpStatus|contentType|bytes|finalUrl|lastChangedAt)\"' || true)"
-          if [ -z "$meaningful" ]; then
-            git restore --source=HEAD -- data/aga-source-status.json
-          fi
-      - name: Preparar relatório no branch de revisão
+      - name: Abrir issue para nova revisão
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXISTING_REVIEW_SIGNATURE: '8faaa56559594f522b71c5077ca40eb6a81a593a52bbb20dc718e51f30090757'
         run: |
           set -euo pipefail
           report=data/aga-source-status.json
-          review=refs/heads/codex/aga-source-review
-          if git diff --quiet -- "$report"; then
+          selector='[.sources[] | {id, status, changeDetected, clinicalReviewPending, contentHash, error, httpStatus, contentType, bytes, finalUrl}] | sort_by(.id)'
+          signature() {
+            jq -ceS "$selector" | sha256sum | cut -d' ' -f1
+          }
+          fingerprint=$(signature < "$report")
+          baseline=$(git show "HEAD:$report" | signature)
+          if [ "$fingerprint" = "$baseline" ]; then
             echo 'Sem mudança que exija revisão.'
             exit 0
           fi
-
-          base=$(git rev-parse HEAD)
-          bot_email='41898282+github-actions[bot]@users.noreply.github.com'
-          old=$(git ls-remote --heads origin "$review" | cut -f1)
-          parents=(-p "$base")
-          if [ -n "$old" ]; then
-            git fetch --no-tags origin "$review"
-            previous=$(git rev-parse FETCH_HEAD)
-            if [ "$previous" != "$old" ]; then
-              echo 'O branch de revisão mudou durante esta execução.' >&2
-              exit 1
-            fi
-            if ! git merge-base --is-ancestor "$old" "$base"; then
-              if [ "$(git diff --name-only "$base...$old")" != "$report" ] ||
-                 [ "$(git log --format=%ce "$base..$old" | sort -u)" != "$bot_email" ]; then
-                echo 'O branch de revisão contém alterações fora do escopo da automação.' >&2
-                exit 1
-              fi
-              parents+=(-p "$old")
-            fi
-          fi
-
-          git add -- "$report"
-          test "$(git diff --cached --name-only)" = "$report"
-          tree=$(git write-tree)
-          if [ -n "$old" ] && [ "$(git rev-parse "$old^{tree}")" = "$tree" ]; then
-            echo 'A mesma revisão já foi preparada.'
+          if [ "$fingerprint" = "$EXISTING_REVIEW_SIGNATURE" ]; then
+            echo 'O mesmo relatório já está no pedido de revisão anterior.'
             exit 0
           fi
-          commit=$(git -c user.name='github-actions[bot]' -c user.email="$bot_email" \
-            commit-tree "$tree" "${parents[@]}" -m 'Atualiza verificação de fontes oficiais da AGA')
-          git push origin "$commit:$review"
-          echo "Relatório preparado para revisão: $commit"
+
+          marker="<!-- aga-source-review:$fingerprint -->"
+          if gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" |
+            jq -es --arg marker "$marker" 'any(.[][]; .pull_request == null and ((.body // "") | contains($marker)))'; then
+            echo 'Já existe uma issue para esta alteração.'
+            exit 0
+          else
+            result=("${PIPESTATUS[@]}")
+            if [ "${result[0]}" -ne 0 ] || [ "${result[1]}" -ne 1 ]; then
+              echo 'Não foi possível verificar issues anteriores.' >&2
+              exit 1
+            fi
+          fi
+
+          body=$(mktemp)
+          trap 'rm -f "$body"' EXIT
+          {
+            printf '%s\n\n' "$marker"
+            printf 'A checagem encontrou uma mudança no relatório de fontes públicas da AGA. Isso não comprova uma mudança de recomendação clínica.\n\n'
+            printf 'O relatório JSON completo está nos artefatos da [execução do GitHub Actions](%s/%s/actions/runs/%s).\n\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            printf 'Revise as fontes oficiais antes de propor qualquer mudança de critérios. Nenhuma regra clínica foi alterada.\n'
+          } > "$body"
+          gh issue create --repo "$GITHUB_REPOSITORY" --title 'Revisão clínica: fontes oficiais da AGA' --body-file "$body"
